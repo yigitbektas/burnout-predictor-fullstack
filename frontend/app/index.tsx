@@ -1,30 +1,29 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  BackHandler,
   KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
+  StyleProp,
   StyleSheet,
   Text,
   TextInput,
   View,
+  ViewStyle,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-const API_URL = 'http://10.0.2.2:8000/predict';
+// Gerçek telefonda test ederken EXPO_PUBLIC_API_URL ile tam adres verilebilir.
+// 10.0.2.2 yalnızca Android emülatöründe bilgisayara karşılık gelir.
+const API_URL =
+  process.env.EXPO_PUBLIC_API_URL ??
+  (Platform.OS === 'android'
+    ? 'http://10.0.2.2:8000/predict'
+    : 'http://127.0.0.1:8000/predict');
 
-type FieldType = 'number' | 'select';
-
-interface FieldConfig {
-  key: keyof BurnoutFormData;
-  label: string;
-  hint?: string;
-  type: FieldType;
-  keyboard?: 'numeric' | 'decimal-pad';
-  options?: string[];
-}
+const REQUEST_TIMEOUT_MS = 15000;
 
 interface BurnoutFormData {
   Age: string;
@@ -62,6 +61,19 @@ interface BurnoutFormData {
   Absenteeism_Days: string;
 }
 
+type FieldKey = keyof BurnoutFormData;
+
+type FieldConfig = { key: FieldKey; label: string } & (
+  | { type: 'select'; options: string[] }
+  | {
+      type: 'number';
+      min: number;
+      max?: number;
+      integer?: boolean;
+      hint: string;
+    }
+);
+
 interface PredictionResponse {
   burnout_score: number;
   risk_level: string;
@@ -76,300 +88,281 @@ interface StepConfig {
 }
 
 const YES_NO = ['Yes', 'No'];
+const QUALITY = ['Poor', 'Average', 'Good', 'Excellent'];
+
+// Ekranda Türkçe gösterilir; API'ye İngilizce değerler aynen gönderilir.
+const OPTION_LABELS: Record<string, string> = {
+  Female: 'Kadın',
+  Male: 'Erkek',
+  Other: 'Diğer',
+  'High School': 'Lise',
+  Diploma: 'Ön lisans',
+  Bachelor: 'Lisans',
+  Master: 'Yüksek lisans',
+  PhD: 'Doktora',
+  Employed: 'Çalışan',
+  'Self-Employed': 'Serbest çalışan',
+  Student: 'Öğrenci',
+  Unemployed: 'Çalışmıyor',
+  Yes: 'Evet',
+  No: 'Hayır',
+  Poor: 'Zayıf',
+  Average: 'Orta',
+  Good: 'İyi',
+  Excellent: 'Çok iyi',
+  Low: 'Düşük',
+  Moderate: 'Orta',
+  High: 'Yüksek',
+  Never: 'Hiç',
+  Rarely: 'Nadiren',
+  Weekly: 'Haftalık',
+  Daily: 'Her gün',
+};
 
 const STEPS: StepConfig[] = [
   {
     title: 'Kişisel Bilgiler',
-    subtitle: 'Temel profil bilgilerinizi girin.',
+    subtitle: 'Temel profil bilgileriniz.',
     fields: [
-      { key: 'Age', label: 'Yaş', type: 'number', keyboard: 'decimal-pad', hint: 'Örn: 28' },
-      {
-        key: 'Gender',
-        label: 'Cinsiyet',
-        type: 'select',
-        options: ['Female', 'Male', 'Other'],
-      },
+      { key: 'Age', label: 'Yaş', type: 'number', min: 1, max: 120, hint: 'Örnek: 28' },
+      { key: 'Gender', label: 'Cinsiyet', type: 'select', options: ['Female', 'Male', 'Other'] },
       {
         key: 'Education_Level',
-        label: 'Eğitim Seviyesi',
+        label: 'Eğitim seviyesi',
         type: 'select',
         options: ['High School', 'Diploma', 'Bachelor', 'Master', 'PhD'],
       },
       {
         key: 'Employment_Status',
-        label: 'İstihdam Durumu',
+        label: 'İstihdam durumu',
         type: 'select',
         options: ['Employed', 'Self-Employed', 'Student', 'Unemployed'],
       },
       {
         key: 'Monthly_Income_USD',
-        label: 'Aylık Gelir (USD)',
+        label: 'Aylık gelir (USD)',
         type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 4500',
+        min: 0,
+        hint: 'Binlik ayırıcı kullanmayın. Örnek: 4500',
       },
       {
         key: 'Work_Hours_Per_Week',
-        label: 'Haftalık Çalışma Saati',
+        label: 'Haftalık çalışma saati',
         type: 'number',
-        keyboard: 'numeric',
-        hint: 'Örn: 40',
+        min: 0,
+        max: 168,
+        integer: true,
+        hint: 'Örnek: 40',
       },
     ],
   },
   {
-    title: 'İş & Uyku',
-    subtitle: 'Çalışma düzeni ve uyku alışkanlıklarınız.',
+    title: 'İş ve Uyku',
+    subtitle: 'Çalışma düzeniniz ve uyku alışkanlıklarınız.',
     fields: [
-      { key: 'Remote_Work', label: 'Uzaktan Çalışma', type: 'select', options: YES_NO },
-      {
-        key: 'Job_Satisfaction',
-        label: 'İş Memnuniyeti',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '1 – 10',
-      },
-      {
-        key: 'Work_Life_Balance',
-        label: 'İş-Yaşam Dengesi',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '1 – 10',
-      },
-      {
-        key: 'Sleep_Hours',
-        label: 'Uyku Süresi (saat)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 7',
-      },
-      {
-        key: 'Sleep_Quality',
-        label: 'Uyku Kalitesi',
-        type: 'select',
-        options: ['Poor', 'Average', 'Good', 'Excellent'],
-      },
-      {
-        key: 'Stress_Level',
-        label: 'Stres Seviyesi',
-        type: 'select',
-        options: ['Low', 'Moderate', 'High'],
-      },
+      { key: 'Remote_Work', label: 'Uzaktan çalışma', type: 'select', options: YES_NO },
+      { key: 'Job_Satisfaction', label: 'İş memnuniyeti', type: 'number', min: 1, max: 10, hint: '1 (çok düşük) – 10 (çok yüksek)' },
+      { key: 'Work_Life_Balance', label: 'İş-yaşam dengesi', type: 'number', min: 1, max: 10, hint: '1 (çok kötü) – 10 (çok iyi)' },
+      { key: 'Sleep_Hours', label: 'Günlük uyku süresi (saat)', type: 'number', min: 0, max: 24, hint: 'Örnek: 7,5' },
+      { key: 'Sleep_Quality', label: 'Uyku kalitesi', type: 'select', options: QUALITY },
+      { key: 'Stress_Level', label: 'Stres seviyesi', type: 'select', options: ['Low', 'Moderate', 'High'] },
     ],
   },
   {
-    title: 'Ruh Hali & Aktivite',
-    subtitle: 'Duygusal durum ve fiziksel aktivite.',
+    title: 'Ruh Hali ve Aktivite',
+    subtitle: 'Duygusal durumunuz ve fiziksel aktiviteniz.',
     fields: [
-      {
-        key: 'Anxiety_Score',
-        label: 'Anksiyete Skoru',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '0 – 100',
-      },
-      {
-        key: 'Depression_Score',
-        label: 'Depresyon Skoru',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '0 – 100',
-      },
-      {
-        key: 'Mood_Score',
-        label: 'Ruh Hali Skoru',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '1 – 10',
-      },
-      {
-        key: 'Emotional_Stability',
-        label: 'Duygusal Denge',
-        type: 'number',
-        keyboard: 'numeric',
-        hint: '1 – 10',
-      },
-      {
-        key: 'Physical_Activity_Hours',
-        label: 'Haftalık Spor (saat)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 3',
-      },
-      {
-        key: 'Exercise_Frequency',
-        label: 'Egzersiz Sıklığı',
-        type: 'select',
-        options: ['Never', 'Rarely', 'Weekly', 'Daily'],
-      },
+      { key: 'Anxiety_Score', label: 'Kaygı puanı', type: 'number', min: 0, max: 100, hint: '0 (hiç) – 100 (çok yoğun)' },
+      { key: 'Depression_Score', label: 'Depresyon puanı', type: 'number', min: 0, max: 100, hint: '0 (hiç) – 100 (çok yoğun)' },
+      { key: 'Mood_Score', label: 'Ruh hali puanı', type: 'number', min: 1, max: 10, hint: '1 (çok kötü) – 10 (çok iyi)' },
+      { key: 'Emotional_Stability', label: 'Duygusal denge', type: 'number', min: 1, max: 10, integer: true, hint: '1 (çok düşük) – 10 (çok yüksek)' },
+      { key: 'Physical_Activity_Hours', label: 'Haftalık spor (saat)', type: 'number', min: 0, max: 168, hint: 'Örnek: 3' },
+      { key: 'Exercise_Frequency', label: 'Egzersiz sıklığı', type: 'select', options: ['Never', 'Rarely', 'Weekly', 'Daily'] },
     ],
   },
   {
-    title: 'Dijital & Alışkanlıklar',
+    title: 'Dijital Yaşam ve Alışkanlıklar',
     subtitle: 'Ekran süresi, kahve ve benzeri alışkanlıklar.',
     fields: [
-      {
-        key: 'Meditation_Minutes',
-        label: 'Meditasyon (dk/gün)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 10',
-      },
-      {
-        key: 'Screen_Time_Hours',
-        label: 'Ekran Süresi (saat/gün)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 6',
-      },
-      {
-        key: 'Social_Media_Hours',
-        label: 'Sosyal Medya (saat/gün)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 2',
-      },
-      {
-        key: 'Gaming_Hours',
-        label: 'Oyun (saat/gün)',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: 'Örn: 1',
-      },
-      {
-        key: 'Coffee_Cups_Per_Day',
-        label: 'Günlük Kahve (fincan)',
-        type: 'number',
-        keyboard: 'numeric',
-        hint: 'Örn: 2',
-      },
-      {
-        key: 'Alcohol_Consumption',
-        label: 'Alkol Tüketimi',
-        type: 'select',
-        options: YES_NO,
-      },
+      { key: 'Meditation_Minutes', label: 'Günlük meditasyon (dakika)', type: 'number', min: 0, max: 1440, hint: 'Yapmıyorsanız 0 yazın' },
+      { key: 'Screen_Time_Hours', label: 'Günlük ekran süresi (saat)', type: 'number', min: 0, max: 24, hint: 'Örnek: 6' },
+      { key: 'Social_Media_Hours', label: 'Günlük sosyal medya (saat)', type: 'number', min: 0, max: 24, hint: 'Örnek: 2' },
+      { key: 'Gaming_Hours', label: 'Günlük oyun (saat)', type: 'number', min: 0, max: 24, hint: 'Oynamıyorsanız 0 yazın' },
+      { key: 'Coffee_Cups_Per_Day', label: 'Günlük kahve (fincan)', type: 'number', min: 0, max: 50, integer: true, hint: 'Örnek: 2' },
+      { key: 'Alcohol_Consumption', label: 'Alkol tüketimi', type: 'select', options: YES_NO },
     ],
   },
   {
-    title: 'Sağlık & Destek',
-    subtitle: 'Yaşam tarzı ve destek sisteminiz.',
+    title: 'Sağlık ve Destek',
+    subtitle: 'Yaşam tarzınız ve destek sisteminiz.',
     fields: [
-      { key: 'Smoking', label: 'Sigara', type: 'select', options: YES_NO },
-      { key: 'Healthy_Diet', label: 'Sağlıklı Beslenme', type: 'select', options: YES_NO },
-      { key: 'Chronic_Stress', label: 'Kronik Stres', type: 'select', options: YES_NO },
-      {
-        key: 'Family_History_Mental_Illness',
-        label: 'Ailede Ruh Sağlığı Öyküsü',
-        type: 'select',
-        options: YES_NO,
-      },
-      {
-        key: 'Therapy_Attendance',
-        label: 'Terapiye Gitme',
-        type: 'select',
-        options: YES_NO,
-      },
-      {
-        key: 'Support_System',
-        label: 'Destek Sistemi',
-        type: 'select',
-        options: ['Poor', 'Average', 'Good', 'Excellent'],
-      },
+      { key: 'Smoking', label: 'Sigara kullanımı', type: 'select', options: YES_NO },
+      { key: 'Healthy_Diet', label: 'Sağlıklı beslenme', type: 'select', options: YES_NO },
+      { key: 'Chronic_Stress', label: 'Kronik stres', type: 'select', options: YES_NO },
+      { key: 'Family_History_Mental_Illness', label: 'Ailede ruh sağlığı öyküsü', type: 'select', options: YES_NO },
+      { key: 'Therapy_Attendance', label: 'Terapiye gitme', type: 'select', options: YES_NO },
+      { key: 'Support_System', label: 'Destek sistemi', type: 'select', options: QUALITY },
     ],
   },
   {
     title: 'Yaşam Sonuçları',
-    subtitle: 'Son birkaç bilgi, ardından risk analizi.',
+    subtitle: 'Son üç bilgi, ardından risk analizi.',
     fields: [
-      {
-        key: 'Life_Satisfaction',
-        label: 'Yaşam Memnuniyeti',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '1 – 10',
-      },
-      {
-        key: 'Productivity_Score',
-        label: 'Verimlilik Skoru',
-        type: 'number',
-        keyboard: 'decimal-pad',
-        hint: '0 – 100',
-      },
-      {
-        key: 'Absenteeism_Days',
-        label: 'Devamsızlık (gün/ay)',
-        type: 'number',
-        keyboard: 'numeric',
-        hint: 'Örn: 2',
-      },
+      { key: 'Life_Satisfaction', label: 'Yaşam memnuniyeti', type: 'number', min: 1, max: 10, hint: '1 (çok düşük) – 10 (çok yüksek)' },
+      { key: 'Productivity_Score', label: 'Verimlilik puanı', type: 'number', min: 0, max: 100, hint: '0 (çok düşük) – 100 (çok yüksek)' },
+      { key: 'Absenteeism_Days', label: 'Aylık devamsızlık (gün)', type: 'number', min: 0, max: 31, integer: true, hint: 'Yoksa 0 yazın' },
     ],
   },
 ];
 
-const EMPTY_FORM: BurnoutFormData = {
-  Age: '',
-  Gender: '',
-  Education_Level: '',
-  Employment_Status: '',
-  Monthly_Income_USD: '',
-  Work_Hours_Per_Week: '',
-  Remote_Work: '',
-  Job_Satisfaction: '',
-  Work_Life_Balance: '',
-  Sleep_Hours: '',
-  Sleep_Quality: '',
-  Stress_Level: '',
-  Anxiety_Score: '',
-  Depression_Score: '',
-  Mood_Score: '',
-  Emotional_Stability: '',
-  Physical_Activity_Hours: '',
-  Exercise_Frequency: '',
-  Meditation_Minutes: '',
-  Screen_Time_Hours: '',
-  Social_Media_Hours: '',
-  Gaming_Hours: '',
-  Coffee_Cups_Per_Day: '',
-  Alcohol_Consumption: '',
-  Smoking: '',
-  Healthy_Diet: '',
-  Chronic_Stress: '',
-  Family_History_Mental_Illness: '',
-  Therapy_Attendance: '',
-  Support_System: '',
-  Life_Satisfaction: '',
-  Productivity_Score: '',
-  Absenteeism_Days: '',
+const ALL_FIELDS = STEPS.flatMap((s) => s.fields);
+
+const EMPTY_FORM = Object.fromEntries(
+  ALL_FIELDS.map((f) => [f.key, ''])
+) as unknown as BurnoutFormData;
+
+// Risk yalnızca renkle değil, simge ve metinle de anlatılır.
+const RISK_STYLES: Record<string, { color: string; icon: string; title: string; message: string }> = {
+  Low: {
+    color: '#146C41',
+    icon: '✓',
+    title: 'Düşük risk',
+    message: 'Tükenmişlik riskiniz düşük görünüyor.',
+  },
+  Moderate: {
+    color: '#8F4A0C',
+    icon: '!',
+    title: 'Orta risk',
+    message: 'Orta düzeyde tükenmişlik riskiniz var. Dinlenme ve iş yükü için önlem almayı düşünün.',
+  },
+  High: {
+    color: '#A32A1E',
+    icon: '⚠',
+    title: 'Yüksek risk',
+    message: 'Tükenmişlik riskiniz yüksek. Bir ruh sağlığı uzmanından destek almanız önerilir.',
+  },
 };
 
-const RISK_COLORS: Record<string, string> = {
-  green: '#1B7F4E',
-  orange: '#C56A1A',
-  red: '#C0392B',
-};
+const normalizeNumber = (value: string) => value.trim().replace(',', '.');
+
+function validateField(field: FieldConfig, value: string): string | null {
+  if (!value.trim()) {
+    return field.type === 'select' ? 'Bir seçenek işaretleyin.' : 'Bu alanı doldurun.';
+  }
+  if (field.type === 'select') return null;
+
+  if (field.key === 'Monthly_Income_USD' && /[.,]\d{3}$/.test(value.trim())) {
+    return 'Binlik ayırıcı olmadan yazın. Örnek: 4500';
+  }
+  const normalized = normalizeNumber(value);
+  if (!/^\d+(\.\d+)?$/.test(normalized)) return 'Yalnızca rakam yazın. Örnek: 5';
+
+  const num = Number(normalized);
+  if (field.integer && !Number.isInteger(num)) return 'Ondalıksız bir sayı yazın.';
+  if (field.max !== undefined && (num < field.min || num > field.max)) {
+    return `${field.min} ile ${field.max} arasında bir değer yazın.`;
+  }
+  if (num < field.min) return `En az ${field.min} olmalı.`;
+  return null;
+}
+
+function buildPayload(formData: BurnoutFormData) {
+  return Object.fromEntries(
+    ALL_FIELDS.map((f) => [
+      f.key,
+      f.type === 'number' ? Number(normalizeNumber(formData[f.key])) : formData[f.key],
+    ])
+  );
+}
+
+function AppButton({
+  label,
+  onPress,
+  variant = 'primary',
+  busy = false,
+  style,
+}: {
+  label: string;
+  onPress: () => void;
+  variant?: 'primary' | 'secondary' | 'link';
+  busy?: boolean;
+  style?: StyleProp<ViewStyle>;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ busy, disabled: busy }}
+      disabled={busy}
+      onPress={onPress}
+      style={(state) => {
+        const hovered = (state as { hovered?: boolean }).hovered;
+        return [
+          styles.button,
+          variant === 'primary' && styles.buttonPrimary,
+          variant === 'secondary' && styles.buttonSecondary,
+          hovered && (variant === 'primary' ? styles.buttonPrimaryHover : styles.buttonHover),
+          state.pressed && styles.pressed,
+          style,
+        ];
+      }}
+    >
+      {busy ? <ActivityIndicator color="#FFF" /> : null}
+      <Text
+        style={[
+          styles.buttonText,
+          variant === 'primary' && styles.buttonTextPrimary,
+          variant === 'link' && styles.buttonTextLink,
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
 
 function OptionChips({
+  label,
   options,
   value,
   onChange,
 }: {
+  label: string;
   options: string[];
   value: string;
   onChange: (v: string) => void;
 }) {
   return (
-    <View style={styles.chipRow}>
+    <View style={styles.chipRow} accessibilityRole="radiogroup" accessibilityLabel={label}>
       {options.map((option) => {
         const selected = value === option;
+        const text = OPTION_LABELS[option] ?? option;
         return (
           <Pressable
             key={option}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: selected }}
+            aria-checked={selected}
+            accessibilityLabel={`${label}: ${text}`}
             onPress={() => onChange(option)}
-            style={[styles.chip, selected && styles.chipSelected]}
+            // react-native-web "radio" rolünde boşluk tuşunu kendisi işlemez.
+            {...(Platform.OS === 'web'
+              ? {
+                  onKeyDown: (e: { key: string; preventDefault: () => void }) => {
+                    if (e.key !== ' ') return;
+                    e.preventDefault();
+                    onChange(option);
+                  },
+                }
+              : null)}
+            style={(state) => [
+              styles.chip,
+              (state as { hovered?: boolean }).hovered && styles.buttonHover,
+              selected && styles.chipSelected,
+              state.pressed && styles.pressed,
+            ]}
           >
             <Text style={[styles.chipText, selected && styles.chipTextSelected]}>
-              {option}
+              {selected ? `✓ ${text}` : text}
             </Text>
           </Pressable>
         );
@@ -383,39 +376,38 @@ export default function BurnoutScreen() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<PredictionResponse | null>(null);
   const [formData, setFormData] = useState<BurnoutFormData>(EMPTY_FORM);
+  const [errors, setErrors] = useState<Partial<Record<FieldKey, string>>>({});
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [undo, setUndo] = useState<{ formData: BurnoutFormData; step: number } | null>(null);
+  const [focused, setFocused] = useState<FieldKey | null>(null);
+
   const scrollRef = useRef<ScrollView>(null);
+  const inputRefs = useRef<Partial<Record<FieldKey, React.ComponentRef<typeof TextInput> | null>>>({});
+  const fieldY = useRef<Partial<Record<FieldKey, number>>>({});
+  const abortRef = useRef<AbortController | null>(null);
 
   const currentStep = STEPS[step];
   const isLastStep = step === STEPS.length - 1;
-  const progress = ((step + 1) / STEPS.length) * 100;
+  const filledCount = ALL_FIELDS.filter((f) => formData[f.key].trim() !== '').length;
+  const errorCount = currentStep.fields.filter((f) => errors[f.key]).length;
 
-  const filledCount = useMemo(
-    () => Object.values(formData).filter((v) => v.trim() !== '').length,
-    [formData]
-  );
+  const scrollToTop = () => scrollRef.current?.scrollTo({ y: 0, animated: false });
 
-  const handleChange = (field: keyof BurnoutFormData, value: string) => {
-    setFormData((prev) => ({ ...prev, [field]: value }));
+  const goToStep = (next: number) => {
+    setStep(next);
+    setErrors({});
+    setRequestError(null);
+    setNotice(null);
+    scrollToTop();
   };
 
-  const validateStep = () => {
-    const missing = currentStep.fields.filter(
-      (field) => !formData[field.key].trim()
-    );
-    if (missing.length > 0) {
-      Alert.alert(
-        'Eksik bilgi',
-        `Lütfen şu alanları doldurun:\n${missing.map((f) => `• ${f.label}`).join('\n')}`
-      );
-      return false;
-    }
-    return true;
-  };
-
-  const goNext = () => {
-    if (!validateStep()) return;
-    setStep((s) => Math.min(s + 1, STEPS.length - 1));
-    scrollRef.current?.scrollTo({ y: 0, animated: true });
+  const cancelRequest = () => {
+    if (!abortRef.current) return;
+    abortRef.current.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setNotice('Tahmin iptal edildi. Yanıtlarınız duruyor.');
   };
 
   const goBack = () => {
@@ -423,113 +415,187 @@ export default function BurnoutScreen() {
       setResult(null);
       return;
     }
-    setStep((s) => Math.max(s - 1, 0));
-    scrollRef.current?.scrollTo({ y: 0, animated: true });
+    goToStep(Math.max(step - 1, 0));
   };
 
-  const handlePredict = async () => {
-    if (!validateStep()) return;
-
-    setLoading(true);
-    setResult(null);
-
-    try {
-      const payload = {
-        Age: parseFloat(formData.Age),
-        Gender: formData.Gender,
-        Education_Level: formData.Education_Level,
-        Employment_Status: formData.Employment_Status,
-        Monthly_Income_USD: parseFloat(formData.Monthly_Income_USD),
-        Work_Hours_Per_Week: parseInt(formData.Work_Hours_Per_Week, 10),
-        Remote_Work: formData.Remote_Work,
-        Job_Satisfaction: parseFloat(formData.Job_Satisfaction),
-        Work_Life_Balance: parseFloat(formData.Work_Life_Balance),
-        Sleep_Hours: parseFloat(formData.Sleep_Hours),
-        Sleep_Quality: formData.Sleep_Quality,
-        Stress_Level: formData.Stress_Level,
-        Anxiety_Score: parseFloat(formData.Anxiety_Score),
-        Depression_Score: parseFloat(formData.Depression_Score),
-        Mood_Score: parseFloat(formData.Mood_Score),
-        Emotional_Stability: parseInt(formData.Emotional_Stability, 10),
-        Physical_Activity_Hours: parseFloat(formData.Physical_Activity_Hours),
-        Exercise_Frequency: formData.Exercise_Frequency,
-        Meditation_Minutes: parseFloat(formData.Meditation_Minutes),
-        Screen_Time_Hours: parseFloat(formData.Screen_Time_Hours),
-        Social_Media_Hours: parseFloat(formData.Social_Media_Hours),
-        Gaming_Hours: parseFloat(formData.Gaming_Hours),
-        Coffee_Cups_Per_Day: parseInt(formData.Coffee_Cups_Per_Day, 10),
-        Alcohol_Consumption: formData.Alcohol_Consumption,
-        Smoking: formData.Smoking,
-        Healthy_Diet: formData.Healthy_Diet,
-        Chronic_Stress: formData.Chronic_Stress,
-        Family_History_Mental_Illness: formData.Family_History_Mental_Illness,
-        Therapy_Attendance: formData.Therapy_Attendance,
-        Support_System: formData.Support_System,
-        Life_Satisfaction: parseFloat(formData.Life_Satisfaction),
-        Productivity_Score: parseFloat(formData.Productivity_Score),
-        Absenteeism_Days: parseInt(formData.Absenteeism_Days, 10),
-      };
-
-      const response = await fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        const errorMsg =
-          typeof data.detail === 'string'
-            ? data.detail
-            : JSON.stringify(data.detail);
-        throw new Error(errorMsg);
+  // Android geri tuşu uygulamadan çıkmak yerine bir adım geri götürür.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (loading) {
+        cancelRequest();
+        return true;
       }
+      if (result || step > 0) {
+        goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  });
 
-      setResult(data);
-    } catch (error: any) {
-      Alert.alert('Hata', error.message || 'API ile bağlantı kurulamadı.');
-    } finally {
-      setLoading(false);
+  // Web'de Escape: süren isteği iptal eder, bilgi/hata kutularını kapatır.
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (loading) cancelRequest();
+      else {
+        setRequestError(null);
+        setNotice(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const handleChange = (field: FieldKey, value: string) => {
+    setFormData((prev) => ({ ...prev, [field]: value }));
+    setErrors((prev) => ({ ...prev, [field]: undefined }));
+    setRequestError(null);
+    setNotice(null);
+    setUndo(null);
+  };
+
+  const handleBlur = (field: FieldConfig) => {
+    setFocused(null);
+    const value = formData[field.key];
+    if (value.trim()) {
+      setErrors((prev) => ({ ...prev, [field.key]: validateField(field, value) ?? undefined }));
     }
   };
 
-  const resetForm = () => {
+  const validateStep = () => {
+    const found: Partial<Record<FieldKey, string>> = {};
+    for (const field of currentStep.fields) {
+      const message = validateField(field, formData[field.key]);
+      if (message) found[field.key] = message;
+    }
+    setErrors(found);
+
+    const first = currentStep.fields.find((f) => found[f.key]);
+    if (!first) return true;
+    inputRefs.current[first.key]?.focus();
+    scrollRef.current?.scrollTo({ y: Math.max((fieldY.current[first.key] ?? 0) - 12, 0), animated: true });
+    return false;
+  };
+
+  const goNext = () => {
+    if (!validateStep()) return;
+    setUndo(null);
+    goToStep(Math.min(step + 1, STEPS.length - 1));
+  };
+
+  const handlePredict = async () => {
+    if (abortRef.current || !validateStep()) return;
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
+
+    setLoading(true);
+    setRequestError(null);
+    setNotice(null);
+
+    try {
+      const response = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildPayload(formData)),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        console.warn('Tahmin isteği başarısız:', response.status, await response.text());
+        setRequestError(
+          response.status === 422
+            ? 'Sunucu bazı yanıtları kabul etmedi. Değerleri kontrol edip tekrar deneyin.'
+            : 'Sunucu şu anda tahmin üretemiyor. Biraz sonra tekrar deneyin.'
+        );
+        return;
+      }
+
+      const data = await response.json();
+      if (typeof data?.burnout_score !== 'number') throw new Error('Beklenmeyen yanıt');
+      // Kullanıcı bu sırada iptal ettiyse sonucu gösterme.
+      if (abortRef.current !== controller) return;
+      setResult(data);
+    } catch (error) {
+      if (abortRef.current !== controller) return;
+      console.warn('Tahmin isteği hatası:', error);
+      setRequestError(
+        timedOut
+          ? 'Sunucu zamanında yanıt vermedi. Bağlantınızı kontrol edip tekrar deneyin.'
+          : 'Sonuç alınamadı. İnternet bağlantınızı ve tahmin sunucusunun açık olduğunu kontrol edip tekrar deneyin.'
+      );
+    } finally {
+      clearTimeout(timer);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
+    }
+  };
+
+  const clearForm = () => {
+    setUndo({ formData, step });
     setFormData(EMPTY_FORM);
     setResult(null);
-    setStep(0);
-    scrollRef.current?.scrollTo({ y: 0, animated: true });
+    goToStep(0);
+  };
+
+  const restoreForm = () => {
+    if (!undo) return;
+    setFormData(undo.formData);
+    goToStep(undo.step);
+    setUndo(null);
+  };
+
+  const focusNext = (key: FieldKey) => {
+    const numeric = currentStep.fields.filter((f) => f.type === 'number');
+    const next = numeric[numeric.findIndex((f) => f.key === key) + 1];
+    if (next) inputRefs.current[next.key]?.focus();
+    else if (isLastStep) handlePredict();
+    else goNext();
   };
 
   if (result) {
-    const accent = RISK_COLORS[result.risk_color] ?? '#1B7F4E';
+    const risk = RISK_STYLES[result.risk_level] ?? {
+      color: '#14323F',
+      icon: 'ℹ',
+      title: result.risk_level,
+      message: result.risk_label,
+    };
     return (
       <SafeAreaView style={styles.safe} edges={['bottom']}>
-        <ScrollView contentContainerStyle={styles.resultContainer}>
-          <Text style={styles.brand}>BurnoutCheck</Text>
-          <Text style={styles.resultTitle}>Analiz sonucu</Text>
-          <Text style={styles.resultSubtitle}>
-            Model skoru ve risk seviyesi aşağıda.
-          </Text>
-
-          <View style={[styles.scoreRing, { borderColor: accent }]}>
-            <Text style={[styles.scoreValue, { color: accent }]}>
-              {result.burnout_score}
+        <ScrollView contentContainerStyle={styles.container}>
+          <View style={styles.resultCard} accessibilityLiveRegion="polite">
+            <Text style={styles.header} accessibilityRole="header">
+              Analiz sonucu
             </Text>
-            <Text style={styles.scoreMax}>/ 100</Text>
+            <View style={[styles.scoreRing, { borderColor: risk.color }]}>
+              <Text style={[styles.scoreValue, { color: risk.color }]}>{result.burnout_score}</Text>
+              <Text style={styles.hint}>/ 100</Text>
+            </View>
+            <Text style={[styles.riskLevel, { color: risk.color }]}>
+              {risk.icon} {risk.title}
+            </Text>
+            <Text style={styles.riskLabel}>{risk.message}</Text>
           </View>
 
-          <Text style={[styles.riskLevel, { color: accent }]}>
-            {result.risk_level}
+          <Text style={styles.disclaimer}>
+            Bu sonuç istatistiksel bir tahmindir; tıbbi teşhis veya profesyonel değerlendirme yerine
+            geçmez.
           </Text>
-          <Text style={styles.riskLabel}>{result.risk_label}</Text>
 
-          <Pressable style={styles.primaryButton} onPress={resetForm}>
-            <Text style={styles.primaryButtonText}>Yeni değerlendirme</Text>
-          </Pressable>
-          <Pressable style={styles.secondaryButton} onPress={goBack}>
-            <Text style={styles.secondaryButtonText}>Forma dön</Text>
-          </Pressable>
+          <AppButton label="Yanıtlarıma dön" variant="secondary" onPress={goBack} />
+          <AppButton label="Yeni değerlendirme" onPress={clearForm} style={styles.spaced} />
         </ScrollView>
       </SafeAreaView>
     );
@@ -546,71 +612,129 @@ export default function BurnoutScreen() {
           contentContainerStyle={styles.container}
           keyboardShouldPersistTaps="handled"
         >
-          <Text style={styles.brand}>BurnoutCheck</Text>
-          <Text style={styles.header}>{currentStep.title}</Text>
-          <Text style={styles.subheader}>{currentStep.subtitle}</Text>
-
-          <View style={styles.progressMeta}>
-            <Text style={styles.stepText}>
-              Adım {step + 1} / {STEPS.length}
-            </Text>
-            <Text style={styles.filledText}>{filledCount}/33 dolu</Text>
-          </View>
-          <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${progress}%` }]} />
-          </View>
-
-          {currentStep.fields.map((field) => (
-            <View key={field.key} style={styles.fieldBlock}>
-              <Text style={styles.label}>{field.label}</Text>
-              {field.hint ? <Text style={styles.hint}>{field.hint}</Text> : null}
-
-              {field.type === 'select' && field.options ? (
-                <OptionChips
-                  options={field.options}
-                  value={formData[field.key]}
-                  onChange={(v) => handleChange(field.key, v)}
-                />
-              ) : (
-                <TextInput
-                  style={styles.input}
-                  value={formData[field.key]}
-                  onChangeText={(v) => handleChange(field.key, v)}
-                  keyboardType={field.keyboard ?? 'default'}
-                  placeholder={field.hint}
-                  placeholderTextColor="#8A97A8"
-                />
-              )}
+          {undo ? (
+            <View style={styles.infoBox} accessibilityLiveRegion="polite">
+              <Text style={styles.infoText}>ℹ Form temizlendi.</Text>
+              <AppButton label="Geri al" variant="secondary" onPress={restoreForm} />
             </View>
-          ))}
+          ) : null}
+
+          <Text style={styles.stepText}>
+            Adım {step + 1} / {STEPS.length} · {filledCount}/{ALL_FIELDS.length} alan dolu
+          </Text>
+          <View
+            style={styles.progressTrack}
+            accessibilityRole="progressbar"
+            accessibilityLabel="Form ilerlemesi"
+            accessibilityValue={{ min: 0, max: ALL_FIELDS.length, now: filledCount }}
+          >
+            <View style={[styles.progressFill, { width: `${(filledCount / ALL_FIELDS.length) * 100}%` }]} />
+          </View>
+
+          <Text style={styles.header} accessibilityRole="header">
+            {currentStep.title}
+          </Text>
+          <Text style={styles.subheader}>{currentStep.subtitle} Tüm alanlar zorunludur.</Text>
+
+          {currentStep.fields.map((field) => {
+            const error = errors[field.key];
+            return (
+              <View
+                key={field.key}
+                style={styles.fieldBlock}
+                onLayout={(e) => {
+                  fieldY.current[field.key] = e.nativeEvent.layout.y;
+                }}
+              >
+                <Text style={styles.label}>{field.label}</Text>
+                {field.type === 'number' ? (
+                  <>
+                    <Text style={styles.hint}>{field.hint}</Text>
+                    <TextInput
+                      ref={(node) => {
+                        inputRefs.current[field.key] = node;
+                      }}
+                      style={[
+                        styles.input,
+                        focused === field.key && styles.inputFocused,
+                        !!error && styles.inputError,
+                      ]}
+                      value={formData[field.key]}
+                      onChangeText={(v) => handleChange(field.key, v)}
+                      onFocus={() => setFocused(field.key)}
+                      onBlur={() => handleBlur(field)}
+                      onSubmitEditing={() => focusNext(field.key)}
+                      submitBehavior="submit"
+                      returnKeyType="next"
+                      editable={!loading}
+                      keyboardType={field.integer ? 'number-pad' : 'decimal-pad'}
+                      accessibilityLabel={`${field.label}. ${field.hint}${error ? `. Hata: ${error}` : ''}`}
+                      aria-invalid={!!error}
+                    />
+                  </>
+                ) : (
+                  <OptionChips
+                    label={field.label}
+                    options={field.options}
+                    value={formData[field.key]}
+                    onChange={(v) => {
+                      if (!loading) handleChange(field.key, v);
+                    }}
+                  />
+                )}
+                {error ? (
+                  <Text style={styles.errorText} accessibilityLiveRegion="polite">
+                    ⚠ Hata: {error}
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })}
+
+          {errorCount > 0 ? (
+            <View style={styles.errorBox} accessibilityRole="alert">
+              <Text style={styles.errorText}>
+                ⚠ {errorCount} alanı düzeltin. İlgili alanların altında açıklama var.
+              </Text>
+            </View>
+          ) : null}
+
+          {requestError ? (
+            <View style={styles.errorBox} accessibilityRole="alert">
+              <Text style={styles.errorTitle}>⚠ Tahmin yapılamadı</Text>
+              <Text style={styles.errorText}>{requestError}</Text>
+              <Text style={styles.hint}>Yanıtlarınız duruyor.</Text>
+            </View>
+          ) : null}
+
+          {notice ? (
+            <View style={styles.infoBox} accessibilityLiveRegion="polite">
+              <Text style={styles.infoText}>ℹ {notice}</Text>
+            </View>
+          ) : null}
 
           <View style={styles.navRow}>
-            {step > 0 ? (
-              <Pressable style={styles.secondaryButtonInline} onPress={goBack}>
-                <Text style={styles.secondaryButtonText}>Geri</Text>
-              </Pressable>
-            ) : (
-              <View style={styles.navSpacer} />
-            )}
+            {loading ? (
+              <AppButton label="İptal" variant="secondary" onPress={cancelRequest} style={styles.navBack} />
+            ) : step > 0 ? (
+              <AppButton label="Geri" variant="secondary" onPress={goBack} style={styles.navBack} />
+            ) : null}
 
             {isLastStep ? (
-              <Pressable
-                style={[styles.primaryButtonInline, loading && styles.buttonDisabled]}
+              <AppButton
+                label={loading ? 'Hesaplanıyor…' : requestError ? 'Tekrar dene' : 'Tahmin et'}
+                busy={loading}
                 onPress={handlePredict}
-                disabled={loading}
-              >
-                {loading ? (
-                  <ActivityIndicator color="#FFF" />
-                ) : (
-                  <Text style={styles.primaryButtonText}>Tahmin Et</Text>
-                )}
-              </Pressable>
+                style={styles.navNext}
+              />
             ) : (
-              <Pressable style={styles.primaryButtonInline} onPress={goNext}>
-                <Text style={styles.primaryButtonText}>Devam Et</Text>
-              </Pressable>
+              <AppButton label="Devam et" onPress={goNext} style={styles.navNext} />
             )}
           </View>
+
+          {filledCount > 0 && !loading ? (
+            <AppButton label="Formu temizle" variant="link" onPress={clearForm} style={styles.clear} />
+          ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -619,177 +743,109 @@ export default function BurnoutScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  safe: {
-    flex: 1,
-    backgroundColor: '#E8F0F4',
-  },
+  safe: { flex: 1, backgroundColor: '#E8F0F4' },
   container: {
-    paddingHorizontal: 22,
+    width: '100%',
+    maxWidth: 560,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
     paddingTop: 12,
     paddingBottom: 36,
   },
-  brand: {
-    fontFamily: Platform.select({ ios: 'Georgia', android: 'serif', default: 'serif' }),
-    fontSize: 28,
-    color: '#0F3D4C',
-    letterSpacing: -0.5,
-    marginBottom: 8,
-  },
-  header: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#14323F',
-    marginBottom: 4,
-  },
-  subheader: {
-    fontSize: 14,
-    color: '#5A6B78',
-    marginBottom: 18,
-    lineHeight: 20,
-  },
-  progressMeta: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  stepText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#0F3D4C',
-  },
-  filledText: {
-    fontSize: 12,
-    color: '#6B7C89',
-  },
+  header: { fontSize: 22, fontWeight: '700', color: '#14323F', marginBottom: 4 },
+  subheader: { fontSize: 14, color: '#4F616D', marginBottom: 24, lineHeight: 20 },
+  stepText: { fontSize: 13, fontWeight: '600', color: '#0F3D4C', marginBottom: 8 },
   progressTrack: {
-    height: 6,
+    height: 8,
     backgroundColor: '#C9D8E0',
     borderRadius: 999,
     overflow: 'hidden',
-    marginBottom: 22,
+    marginBottom: 24,
   },
-  progressFill: {
-    height: '100%',
-    backgroundColor: '#1F6F7A',
-  },
-  fieldBlock: {
-    marginBottom: 18,
-  },
-  label: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#1C3340',
-    marginBottom: 4,
-  },
-  hint: {
-    fontSize: 12,
-    color: '#7A8B98',
-    marginBottom: 8,
-  },
+  progressFill: { height: '100%', backgroundColor: '#1F6F7A' },
+  fieldBlock: { marginBottom: 28 },
+  label: { fontSize: 15, fontWeight: '600', color: '#1C3340', marginBottom: 6 },
+  hint: { fontSize: 13, color: '#4F616D', marginBottom: 6 },
   input: {
+    minHeight: 52,
     backgroundColor: '#F7FBFC',
-    borderWidth: 1,
-    borderColor: '#B8CBD4',
-    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: '#6E8793',
+    borderRadius: 12,
     paddingHorizontal: 14,
     paddingVertical: 12,
     fontSize: 16,
     color: '#14323F',
   },
-  chipRow: {
+  inputFocused: { borderColor: '#0B5FFF', backgroundColor: '#FFFFFF' },
+  inputError: { borderColor: '#A32A1E' },
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  chip: {
+    minHeight: 48,
+    minWidth: 72,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    backgroundColor: '#F7FBFC',
+    borderWidth: 2,
+    borderColor: '#6E8793',
+  },
+  chipSelected: { backgroundColor: '#155E68', borderColor: '#155E68' },
+  chipText: { fontSize: 14, color: '#1C3340', fontWeight: '600' },
+  chipTextSelected: { color: '#FFFFFF' },
+  errorText: { fontSize: 14, color: '#8E2319', fontWeight: '600', marginTop: 6, lineHeight: 20 },
+  errorTitle: { fontSize: 16, color: '#8E2319', fontWeight: '800' },
+  errorBox: {
+    backgroundColor: '#FCEDEB',
+    borderWidth: 2,
+    borderColor: '#A32A1E',
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 12,
+    gap: 4,
+  },
+  infoBox: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-  },
-  chip: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
     backgroundColor: '#F7FBFC',
     borderWidth: 1,
-    borderColor: '#B8CBD4',
+    borderColor: '#6E8793',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 16,
   },
-  chipSelected: {
-    backgroundColor: '#1F6F7A',
-    borderColor: '#1F6F7A',
-  },
-  chipText: {
-    fontSize: 13,
-    color: '#2A4450',
-    fontWeight: '500',
-  },
-  chipTextSelected: {
-    color: '#FFFFFF',
-  },
-  navRow: {
+  infoText: { flexShrink: 1, fontSize: 14, color: '#1C3340', lineHeight: 20 },
+  navRow: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  navBack: { flex: 1 },
+  navNext: { flex: 2 },
+  button: {
+    minHeight: 52,
     flexDirection: 'row',
-    gap: 12,
-    marginTop: 10,
-  },
-  navSpacer: { flex: 1 },
-  primaryButtonInline: {
-    flex: 1.4,
-    backgroundColor: '#1F6F7A',
-    paddingVertical: 14,
+    gap: 8,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 20,
     borderRadius: 12,
+  },
+  buttonPrimary: { backgroundColor: '#155E68', elevation: 2 },
+  buttonPrimaryHover: { backgroundColor: '#0F4A52' },
+  buttonSecondary: { borderWidth: 2, borderColor: '#6E8793' },
+  buttonHover: { backgroundColor: '#DAE8EE' },
+  pressed: { opacity: 0.7 },
+  buttonText: { fontSize: 16, fontWeight: '700', color: '#1C3340' },
+  buttonTextPrimary: { color: '#FFFFFF' },
+  buttonTextLink: { fontSize: 14, textDecorationLine: 'underline' },
+  clear: { alignSelf: 'center', marginTop: 32 },
+  spaced: { marginTop: 24 },
+  resultCard: {
+    backgroundColor: '#F7FBFC',
+    borderRadius: 16,
+    padding: 24,
     alignItems: 'center',
-  },
-  secondaryButtonInline: {
-    flex: 1,
-    backgroundColor: 'transparent',
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: '#8AA3AE',
-  },
-  primaryButton: {
-    backgroundColor: '#1F6F7A',
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
-    width: '100%',
-    marginTop: 8,
-  },
-  secondaryButton: {
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
-    width: '100%',
-    marginTop: 10,
-    borderWidth: 1,
-    borderColor: '#8AA3AE',
-  },
-  primaryButtonText: {
-    color: '#FFF',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  secondaryButtonText: {
-    color: '#1C3340',
-    fontSize: 15,
-    fontWeight: '600',
-  },
-  buttonDisabled: {
-    opacity: 0.7,
-  },
-  resultContainer: {
-    paddingHorizontal: 24,
-    paddingTop: 24,
-    paddingBottom: 40,
-    alignItems: 'center',
-  },
-  resultTitle: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#14323F',
-    marginTop: 4,
-  },
-  resultSubtitle: {
-    fontSize: 14,
-    color: '#5A6B78',
-    marginBottom: 28,
-    textAlign: 'center',
   },
   scoreRing: {
     width: 160,
@@ -798,29 +854,16 @@ const styles = StyleSheet.create({
     borderWidth: 6,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#F7FBFC',
-    marginBottom: 18,
+    marginVertical: 20,
   },
-  scoreValue: {
-    fontSize: 42,
-    fontWeight: '800',
-  },
-  scoreMax: {
-    fontSize: 14,
-    color: '#6B7C89',
-    marginTop: 2,
-  },
-  riskLevel: {
-    fontSize: 24,
-    fontWeight: '800',
-    marginBottom: 8,
-  },
-  riskLabel: {
-    fontSize: 15,
-    color: '#3D515C',
+  scoreValue: { fontSize: 40, fontWeight: '800' },
+  riskLevel: { fontSize: 24, fontWeight: '800', marginBottom: 8 },
+  riskLabel: { fontSize: 16, color: '#2A4450', textAlign: 'center', lineHeight: 24 },
+  disclaimer: {
+    fontSize: 13,
+    color: '#4F616D',
     textAlign: 'center',
-    lineHeight: 22,
-    marginBottom: 28,
-    paddingHorizontal: 8,
+    lineHeight: 19,
+    marginVertical: 20,
   },
 });
